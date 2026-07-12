@@ -167,7 +167,10 @@ Pod Rate <5%).
 claim decrements pool and WETH together (`fundsSafu` stays balanced); the deficit surfaces only
 when the *last* honest claimant tries to claim.
 
-**PoC outline (Foundry).** Extend `Flood.t.sol::testGerminationRainRoots`:
+**PoC (Foundry).** A ready-to-run PoC is included at
+`protocol/test/foundry/sun/BS01FloodPlentyPoC.t.sol` (run:
+`cd protocol && forge test --match-test test_PoC_BS01 -vvv`). It extends
+`Flood.t.sol::testGerminationRainRoots` and:
 1. After the second `rainSunrise` + `mow(users[3], BEAN)`, assert
    `balanceOfPlenty(users[3], BEAN_ETH_WELL) == 0` → **fails** with a nonzero value while
    `balanceOfRainRoots(users[3]) == 0` already holds (line 257).
