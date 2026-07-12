@@ -2,341 +2,323 @@
 
 *Independent smart-contract security assessment prepared for Immunefi bug-bounty submission.*
 
-- **Target:** Beanstalk protocol smart contracts (`protocol/contracts/**`)
-- **Code version:** 3.0.1 (post L1→L2 / Arbitrum "Reseed")
+- **Target:** Beanstalk protocol smart contracts (`protocol/contracts/**`), as deployed live on **Arbitrum**
+- **Code version:** 3.0.1 — verified identical to canonical `BeanstalkFarms/Beanstalk` master (latest `protocol/contracts` commit `35614ec`, "marketplace fixes and tests", 2025-06-19)
 - **Assessment date:** 2026-07-12
-- **Method:** Two-pass multi-agent static source review with adversarial verification. **No on-chain PoC was executed.**
+- **Method:** Three-pass multi-agent static source review with adversarial verification + independent author confirmation. **No on-chain PoC was executed** (`forge` not available in this environment).
 - **Bug bounty:** https://immunefi.com/bounty/beanstalk (max 1,100,000 Beans)
+
+---
+
+## 0. Live-Production Risk — Direct Answer
+
+**Is anything exploitable in the code deployed on Arbitrum right now?**
+
+**Yes — one plausibly High-severity live bug: `BS-01`, a Flood / Season-of-Plenty
+accounting error** that lets an attacker who deposits one season before a Flood be
+credited Flood proceeds (WETH/wstETH) it was never entitled to, over-drawing the payout
+pool, stealing from honest stalkholders, and bricking the last honest claimant. The code
+facts are independently verified against 3.0.1; confidence is **medium pending a Foundry
+PoC** (the loss magnitude is gated behind an actual Flood occurring).
+
+Everything else that is live is **Low or Informational** (a convert-capacity griefing bug,
+a missing L2 sequencer-uptime check, an enroot dust issue). The previously-noted High on the
+L1 migration surface (`BS-05`) is **DEAD** — the L1→L2 migration is complete and the L1
+diamond is paused/deprecated.
+
+| ID | Severity | Live on Arbitrum? | Finding |
+|----|----------|:---:|---------|
+| **BS-01** | **High** *(medium confidence)* | ✅ **yes** | Flood plenty over-allocation via germinating roots (`LibFlood.balanceOfPlenty`) |
+| **BS-02** | Low | ✅ yes | Per-block convert-capacity double-count (`LibConvert.applyStalkPenalty`) |
+| **BS-03** | Low | ✅ yes | No Arbitrum L2 sequencer-uptime check (`LibChainlinkOracle`) |
+| **BS-04** | Informational | ✅ yes | Enroot mints germinating BDV-delta as active Stalk (`EnrootFacet`) |
+| **BS-05** | High | ❌ **no (dead)** | `L1TokenFacet.transferInternalTokenFrom` missing `checkBeanAsset` (L1 migration, complete) |
+
+**The single item worth preparing an Immunefi submission for is BS-01.** Build the Foundry
+PoC (Section 4) to convert medium→high confidence and quantify the loss.
 
 ---
 
 ## 1. Executive Summary
 
 Beanstalk is a permissionless, credit-based fiat stablecoin protocol implemented as an
-EIP-2535 Diamond proxy, with subsystems for the Silo (deposits earning Stalk/Seeds),
-Field (Pod debt), Barn (Fertilizer/Unripe), Sun/Season (monetary policy & minting),
-the Pod Marketplace, and a composable Farm/Pipeline/Tractor/Depot execution layer. The
-protocol has completed an Ethereum (L1) → Arbitrum (L2) migration.
+EIP-2535 Diamond proxy (Silo deposits, Field/Pod debt, Barn Fertilizer/Unripe, Sun/Season
+monetary policy, Pod Marketplace, and a Farm/Pipeline/Tractor/Depot execution layer), live
+on Arbitrum after the L1→L2 "Reseed."
 
-The codebase is **well defended**. Two architectural controls eliminate the large
-majority of naive value-extraction paths:
+The codebase is **strongly defended**. Two controls eliminate the majority of naive
+exploits:
 
 - **`Invariable` guard modifiers** (`protocol/contracts/beanstalk/Invariable.sol`) —
-  post-execution assertions on every writing function: `fundsSafu` (protocol token
-  balances ≥ all user entitlements), `noNetFlow`/`noOutFlow`/`oneOutFlow` (watched-token
-  balance deltas), and `noSupplyChange`/`noSupplyIncrease` (Bean supply). Consequence:
-  "transfer out more than owed" style drains simply revert.
-- **Dual-lock `ReentrancyGuard`** (`protocol/contracts/beanstalk/ReentrancyGuard.sol`) —
-  `nonReentrant` + `nonReentrantFarm`, correctly gating the deliberate farm/tractor/
-  pipeline re-entrancy.
+  post-execution assertions on every writing function: `fundsSafu` (token balances ≥ user
+  entitlements), `noNetFlow`/`noOutFlow`/`oneOutFlow`, and `noSupplyChange`/`noSupplyIncrease`.
+  Naive "transfer out more than owed" drains revert.
+- **Dual-lock `ReentrancyGuard`** — correctly gates the deliberate farm/tractor/pipeline
+  re-entrancy.
 
-Because of these controls, a viable exploit must **evade** them — by inflating internal
-accounting that represents future value but not a watched balance now (Stalk, Seeds,
-Roots, BDV, Pods, convert capacity), by corrupting the oracle/minting path (where
-`noSupplyIncrease` is satisfied *by construction*), or by operating on a surface where
-the guards are simply **absent** (the L1 migration diamond).
+A viable exploit must therefore **evade** these guards — by inflating internal accounting
+that is future value but not a watched balance now (Stalk, Seeds, Roots, BDV, Pods, **Plenty**,
+convert capacity, germinating amounts), or by corrupting the oracle/mint path (where
+`noSupplyIncrease` is satisfied *by construction*), or on a surface where the guards are absent.
 
-Across two passes covering 22 finder scopes and ~40 verification agents, **15 candidate
-findings** were generated and adversarially verified. **12 were rejected** as
-non-exploitable (see Appendix A — several were sound-looking but collapsed under
-tracing). **Three findings survived.**
+Across three passes (28 finder scopes, ~55 verification agents), **23 candidate findings**
+were generated and adversarially verified. **18 were rejected** (Appendix A). **Five survived**
+— one live High, two live Low, one live Info, and one dead High.
 
-| ID | Severity | Title | Surface |
-|----|----------|-------|---------|
-| **BS-01** | **High** *(context-dependent — see note)* | `L1TokenFacet.transferInternalTokenFrom` omits the `checkBeanAsset` freeze | L1 migration |
-| **BS-02** | **Low** | Convert-capacity used is double-counted per block in `LibConvert.applyStalkPenalty` | Live L2 (Convert) |
-| **BS-03** | **Low / Informational** | Enroot mints a still-germinating deposit's BDV-delta as *active* Stalk/Roots | Live L2 (Silo) |
+**Notably robust:** every attempted single-tx / flash-loan attack on the oracle→mint ΔB path
+was refuted — the Well pump TWA/geometric-mean smoothing and the `LibMinting` 1%-of-supply
+per-season mint cap defeat single-block manipulation of seasonal minting.
 
-| Severity | Count |
+| Severity | Live count |
 |---|---|
 | Critical | 0 |
-| High | 1 (see BS-01 eligibility note) |
-| Medium | 0 |
-| Low | 2 |
-| Informational | (several, Appendix A) |
-
-> **Honest bottom line.** This is a deliberately thin, high-precision result. The
-> single High-severity finding is on the L1 migration surface, whose **live
-> exploitability depends on current on-chain state that must be checked before
-> submitting** (see BS-01). The two live-L2 findings are Low-severity
-> (griefing/timing, no fund loss). The most important output of this review may be
-> **Section 4** — the oracle/mint deltaB path, which the guard architecture cannot
-> protect and which warrants a dedicated human + fuzzing pass.
+| High | **1** (BS-01) |
+| Low | 2 (BS-02, BS-03) |
+| Informational | 1 (BS-04) + Appendix A |
 
 ---
 
-## 2. Scope & Methodology
+## 2. Scope, Methodology & Caveats
 
-**Reviewed:** all live facets and libraries under
-`protocol/contracts/{beanstalk,libraries,ecosystem,tokens,pipeline}`. Particular depth
-on the Convert stack, Silo internal accounting (Stalk/Seeds/Roots/BDV/germination),
-oracle/minting, Season/Sun/Gauge, Field, Marketplace, Farm/Pipeline/Tractor, token/
-internal-balance/permit handling, Diamond/access-control, and the L1↔L2 migration
-paths.
+**Reviewed:** all live facets/libraries under `protocol/contracts/{beanstalk,libraries,
+ecosystem,tokens,pipeline}`, with escalating depth on the Convert stack, Silo internal
+accounting (Stalk/Seeds/Roots/BDV/**germination/Flood**), the oracle→mint ΔB path,
+Season/Sun/Gauge, Field, Marketplace, and Farm/Pipeline/Tractor.
 
-**Excluded / lower priority:** `protocol/contracts/mocks/**` and `protocol/test/**`
-(test-only, not deployed). One-time `init`/`reseed` scripts were evaluated only for
-post-deploy re-callability. Basin/Well/Pump and Pipeline are partly external
-repositories; only their vendored interfaces were in view here.
+**Process:** Pass 1 — 15 broad subsystem finders. Pass 2 — 7 hypothesis-driven finders on the
+newest live-L2 surfaces + completeness critic. Pass 3 — 6 deep finders targeting the
+oracle/mint path and live economic surfaces (Arbitrum-specific hypotheses: sequencer feed,
+ΔB TWA manipulation, flash-loan models). Every candidate was handed to an independent
+adversarial verifier; only survivors are reported. The author then independently re-read the
+load-bearing code for every reported finding (BS-01 traced line-by-line, including `_mow`
+ordering and the existing test gap).
 
-**Process:** Pass 1 fanned out 15 subsystem + cross-cutting finders; Pass 2 ran 7
-deeper, hypothesis-driven finders on the highest-value live-L2 surfaces plus a
-completeness critic. Every candidate finding was handed to an independent adversarial
-verifier instructed to *refute* it against the real code and the guard model. Only
-findings that survived refutation are reported here. The lead author then independently
-re-read the load-bearing code for each surviving finding.
-
-### Critical caveats for the researcher (read before submitting)
-
-1. **Static-only — no executed PoC.** Immunefi's Beanstalk program requires a runnable
-   PoC (and ideally a fix) for the top of the severity band. Treat every finding as a
-   hypothesis to confirm in a fork test first. The repo ships a Foundry harness
-   (`protocol/test/foundry/`, incl. `Migration/L1Receiver.t.sol`, `Convert*`,
-   `sun/Sun.t.sol`) — ideal for PoCs.
-2. **Prior-audit exclusion.** The program **excludes** issues already noted in the
-   Halborn and Trail of Bits reports (`BeanstalkFarms/Beanstalk-Audits`). Cross-check
-   every finding against that repo — a duplicate is ineligible regardless of PoC
-   quality.
-3. **Live-deployment requirement.** Bounties reward bugs exploitable against a *current*
-   deployment with funds at risk. BS-01 in particular hinges on the present state of the
-   L1 Beanstalk diamond (below).
+**Critical caveats before submitting:**
+1. **Static-only — no executed PoC.** Immunefi requires a runnable PoC (ideally a fix) for the
+   top of the severity band. `protocol/test/foundry/` (esp. `sun/Flood.t.sol`) is the ideal
+   harness — BS-01's PoC *extends an existing test*.
+2. **Prior-audit exclusion.** The program **excludes** issues already in the Halborn / Trail of
+   Bits reports (`BeanstalkFarms/Beanstalk-Audits`). Cross-check every finding — especially
+   BS-03 (sequencer check) which auditors routinely flag, and BS-01 which touches the
+   germination redesign that was audited.
+3. **Deployed-vs-repo drift.** Findings are against repo 3.0.1. Confirm the live diamond's
+   facet bytecode matches (governance may have shipped `diamondCut`s after 2025-06-19). This
+   repo *is* current with canonical GitHub master, but GitHub ≠ on-chain.
 
 ---
 
 ## 3. Findings
 
-### BS-01 — [HIGH*] `L1TokenFacet.transferInternalTokenFrom` omits `checkBeanAsset`, allowing migrated internal Bean to be extracted on L1 (double-spend of Beans re-issued on L2)
+### BS-01 — [HIGH] Flood plenty over-allocation: germinating roots credited through the `balanceOfPlenty` current-roots branch
 
-**Location:** `protocol/contracts/beanstalk/migration/L1TokenFacet.sol` ::
-`transferInternalTokenFrom` (lines 77–96). Compare guarded sibling `transferToken`
-(lines 62–71) and the guard `checkBeanAsset` (lines 306–320).
-**Category:** Cross-chain migration / double-spend · **Confidence:** Medium
+**Location:** `protocol/contracts/libraries/Silo/LibFlood.sol` — `balanceOfPlenty` lines
+**221–225** (the `if (s.sys.season.lastSop > s.accts[account].lastUpdate)` branch that
+multiplies by `s.accts[account].roots`). Reached via `handleRainAndSops` (lines 135–144).
+Enabled by `_mow` ordering in `protocol/contracts/libraries/Silo/LibSilo.sol` — `_mow` calls
+`LibGerminate.endAccountGermination` (line 454) **before** `LibFlood.handleRainAndSops`
+(line 471). Loss realized at `protocol/contracts/beanstalk/silo/SiloFacet/ClaimFacet.sol`
+`_claimPlenty` line 104. **Category:** Accounting / theft + DoS · **Confidence:** Medium
+(source-verified; PnL unproven without PoC) · **Live on Arbitrum:** Yes.
 
-**\*Eligibility note (decisive):** This is a genuine code-level defect, verified against
-source. Its bounty value depends entirely on the **current on-chain state of the L1
-Beanstalk diamond**: it is only exploitable if (a) `L1TokenFacet` is still a live facet
-with this selector, (b) internal (Farm-balance) BEAN balances still exist on L1 and were
-*also* re-credited on L2, (c) the raw BEAN backing them is still held by the L1 diamond,
-and (d) residual L1 Bean liquidity remains to monetize extracted BEAN. Because the
-L1→L2 migration is **historical/likely complete**, this may now be non-exploitable
-(no value at risk) and thus reduced to informational for the bounty. **Verify L1 state
-on-chain before submitting.**
+**Root cause.** A Flood ("Season of Plenty") mints Beans, sells them for WETH/wstETH, and
+sizes the payout pool once: `plentyPerSopToken += amountOut`, allocated as
+`sops[rainStart][well] = amountOut * 1e30 / rain.roots`, where `rain.roots = silo.roots`
+snapshotted at rain start. So only roots present at that snapshot are funded.
 
-**Description.** On the post-migration L1 Beanstalk, `transferToken()` calls
-`checkBeanAsset(address(token))`, which reverts for `BEAN`, `BEAN_ETH_WELL`,
-`BEAN_WSTETH_WELL`, and `CURVE_BEAN_METAPOOL`. That guard exists specifically to
-**freeze** Bean-family assets on L1 so the paused snapshot used to re-issue balances on
-L2 stays immutable. The sibling `transferInternalTokenFrom()` performs the identical
-internal→external operation but **never calls `checkBeanAsset`**; it hardcodes
-`fromMode = INTERNAL` and accepts an arbitrary `toMode`.
+`balanceOfPlenty` has **two** contribution branches:
+- **Block A** (lines 198–215, `lastRain > 0`): multiplies by `s.accts[account].sop.rainRoots`,
+  which **correctly** has germinating roots deducted in `handleRainAndSops` (lines 157–166,
+  `rainRoots -= firstGerminatingRoots`).
+- **Block B** (lines 221–225, the `lastRain == 0` fallback): multiplies by raw
+  `s.accts[account].roots` with **no** germinating deduction.
 
-Calling it with `token = BEAN`, `toMode = To.EXTERNAL` routes through
-`LibTransfer.transferToken` → `receiveToken` (`decreaseInternalBalance`, fully covered
-internally so no external pull) → `sendToken` → `token.safeTransfer(recipient, amount)`,
-moving **real BEAN ERC-20 out of the L1 diamond**. When `sender == msg.sender` the
-`spendAllowance` branch is skipped, so no allowance is required.
+Because `_mow` runs `endAccountGermination` first, by the time `balanceOfPlenty` executes,
+`s.accts[account].roots` **already includes** roots that only finished germinating on this very
+mow — roots that were never in `rain.roots`. The developers knew this (verbatim comment at
+`LibFlood.sol:169-170`: *"s.accts[account].roots includes newly finished germinating roots from
+a fresh deposit @ season before rainStart"*) and patched Block A — but **not** Block B.
 
-Independent verification confirmed the two load-bearing facts:
-`ReseedL2Migration.init()` only **pauses** L1 and moves **Well LP tokens** to the BCM —
-it does **not** zero internal balances or move the raw BEAN backing them; and the
-internal→external path does move real BEAN out of the diamond. The reduced L1 diamond
-carries **no `Invariable` modifiers** and `L1TokenFacet` has **no `whenNotPaused`**
-gate, so nothing reverts the extraction.
+**Confirmed by the project's own test.** `test/foundry/sun/Flood.t.sol::testGerminationRainRoots`
+sets up exactly this scenario (deposit → `rainSunrise` → `rainSunrise` → `mow(users[3])`) and
+asserts `balanceOfRainRoots(users[3]) == 0` (line 257) — but **never asserts `balanceOfPlenty`**.
+An account with **zero** legitimate rain roots is thus left with **nonzero** booked plenty.
 
-**Impact.** Any account with an internal BEAN balance on L1 at the snapshot receives the
-equivalent Beans on L2 **and** can additionally extract the same Beans as real L1 BEAN —
-a double-spend of the migrated internal-Bean supply, defeating the `checkBeanAsset`
-freeze that `transferToken` enforces.
+**Impact.** Total booked plenty across accounts exceeds `plentyPerSopToken` by
+`amountOut * R_attacker / rain.roots`. Since `_claimPlenty` does the checked (Solidity 0.8)
+subtraction `plentyPerSopToken[sopToken] -= plenty` (`ClaimFacet.sol:104`), an attacker who
+mows+claims first extracts WETH it is not entitled to, and the **last honest claimant reverts**
+(underflow / insufficient balance) — direct theft of Flood proceeds *and* denial of service. By
+depositing large just before rain, `R_attacker` can be a meaningful fraction of `rain.roots`.
 
-**Attack scenario.**
-1. Attacker receives their `X` Beans on L2 (automatic reseed for an EOA, or
-   `L1ReceiverFacet` merkle claim for a contract).
-2. On L1: `transferInternalTokenFrom(BEAN, attacker, attacker, X, To.EXTERNAL)` —
-   `checkBeanAsset` is never invoked; `X` real BEAN is transferred out.
-3. Attacker now holds `X` L2 BEAN **and** `X` L1 BEAN, and swaps the L1 BEAN into
-   residual L1 Well/Curve liquidity before the BCM redeems its LP.
+**Attack scenario.** Seasons are hourly on Arbitrum; rain onset is on-chain observable (P>1 and
+Pod Rate <5%).
+1. Attacker deposits a large amount in season **N-1** (an ordinary deposit; if rain never comes,
+   no loss and funds are withdrawable).
+2. Rain starts at sunrise **N**; the N-1 deposit is still germinating → excluded from
+   `rain.roots`.
+3. Rain persists; a SOP at sunrise **N+1** mints WETH into the pool.
+4. Attacker does **not** mow during rain (keeps `lastRain == 0`).
+5. After N+1, attacker mows — `endAccountGermination` finalizes the deposit into `.roots`, then
+   `handleRainAndSops` → `balanceOfPlenty` Block B books plenty on the inflated `.roots` — then
+   `claimPlenty` withdraws the WETH. No flash loan (germination spans two sunrises); cost is gas
+   + ~2 hours of recoverable capital.
 
-**PoC outline (Foundry, mainnet fork at post-`reseedL1` state).**
-1. Confirm the account's L2 credit (reseed or merkle).
-2. Call `transferInternalTokenFrom(BEAN, attacker, attacker, X, To.EXTERNAL)`; assert
-   external BEAN increases by `X`.
-3. **Control:** `transferToken(BEAN, attacker, X, 1, 0)` reverts with
-   `"TokenFacet: Beans cannot be transferred."` — proving the intended freeze that
-   `transferInternalTokenFrom` bypasses.
+*Guards evaded:* `mow` is a pure storage write (`fundsSafu`/`noNetFlow` pass); the attacker's own
+claim decrements pool and WETH together (`fundsSafu` stays balanced); the deficit surfaces only
+when the *last* honest claimant tries to claim.
 
-**Recommended fix.** Add `checkBeanAsset(address(token));` as the first statement of
-`transferInternalTokenFrom` (and any other `L1TokenFacet` transfer/wrap entrypoint that
-can touch Bean-family assets), mirroring `transferToken`. Defense-in-depth:
-`ReseedL2Migration.init()` should zero/burn all Bean-family internal balances on L1 at
-migration time so no extractable L1 copy remains.
+**PoC outline (Foundry).** Extend `Flood.t.sol::testGerminationRainRoots`:
+1. After the second `rainSunrise` + `mow(users[3], BEAN)`, assert
+   `balanceOfPlenty(users[3], BEAN_ETH_WELL) == 0` → **fails** with a nonzero value while
+   `balanceOfRainRoots(users[3]) == 0` already holds (line 257).
+2. Have `users[3]` `claimPlenty(BEAN_ETH_WELL)` (transfers WETH), then a legitimate
+   snapshot stalkholder `claimPlenty` → observe revert at `ClaimFacet.sol:104`.
+3. Assert `Σ(booked plenty) > s.sys.sop.plentyPerSopToken[WETH]`, surplus
+   `== amountOut * users3Roots / rain.roots`.
 
----
-
-### BS-02 — [LOW] Convert-capacity "used" is double-counted per block in `LibConvert.applyStalkPenalty`
-
-**Location:** `protocol/contracts/libraries/Convert/LibConvert.sol` —
-`applyStalkPenalty` (writes, lines 240–248), `calculateStalkPenalty` (returns, lines
-295–300), `calculateConvertCapacityPenalty` (line 337), `calculatePerWellCapacity`
-(line 372). **Category:** Accounting corruption · **Confidence:** High (independently
-re-traced)
-
-**Description.** The per-block convert-capacity tracker is updated with a value that
-already includes the pre-existing stored usage, so it is added twice.
-
-`calculateConvertCapacityPenalty` and `calculatePerWellCapacity` return **cumulative**
-figures, not deltas:
-```solidity
-// line 337
-pdCapacity.overall = convertCap.overallConvertCapacityUsed.add(overallAmountInDirectionOfPeg); // stored_used + amount
-// line 372
-pdCapacityToken = convertCap.wellConvertCapacityUsed[wellToken].add(amountInDirectionOfPeg);     // stored_used + amount
-```
-`calculateStalkPenalty` forwards these (lines 295–300), and `applyStalkPenalty` then
-`.add`s them back onto the **same** storage slots (lines 240–248):
-```solidity
-convertCap.overallConvertCapacityUsed = convertCap.overallConvertCapacityUsed.add(overallConvertCapacityUsed);
-```
-So the new stored value becomes `2 * stored_used + amount`. On the **first** convert of a
-block `stored_used == 0` → correct; on every **subsequent** same-block convert (Arbitrum
-blocks are ~0.25 s) the stored `used` roughly doubles: `a₁ → 2a₁+a₂ → 4a₁+2a₂+a₃ …`
-(exponential). The penalty for the *current* convert is computed correctly (it reads the
-pre-write value at lines 325–333); only *later* converts in the same block see the
-inflated `used`.
-
-**Impact (no fund loss; same-L2-block scope).**
-- **Convert griefing / liveness:** the 2nd+ Bean↔Well converts in a block see an inflated
-  `overallConvertCapacityUsed`, producing a spurious stalk penalty. Since
-  `ConvertFacet.convert` enforces `require(stalkPenaltyBdv == 0)`
-  (`LibPipelineConvert.checkForValidConvertAndUpdateConvertCapacity`), those converts
-  **revert** even though real capacity remains — an attacker can land a few tiny at-peg
-  converts to exhaust the *reported* capacity and block peg-defending arbitrage for the
-  rest of the block, at only gas + dust cost.
-- **Over-penalty:** in `pipelineConvert` (no `require`), the inflated `used` silently
-  over-burns the victim's grown Stalk.
-- **View DoS:** `ConvertGettersFacet.getWellConvertCapacity` computes
-  `abs(cappedReservesDeltaB(well)).sub(wellConvertCapacityUsed[well])`; once inflated
-  `used` exceeds the well's capped deltaB, the checked `.sub` **underflows and reverts**,
-  breaking frontends/integrations.
-
-The error is always in the **restrictive** direction — capacity can never be *exceeded*,
-so there is no over-conversion, drain, or mint abuse. This bounds it to Low, though the
-peg-defense griefing + integration breakage could be argued Low–Medium.
-
-**PoC outline.** With overall deltaB > 0 and `cap = abs(overallCappedDeltaB())`, in one
-L2 block: convert `cap/2` (stores `cap/2`), convert `cap/2` again (stores
-`0.5cap + (0.5cap+0.5cap) = 1.5cap > cap`); a third honest convert now hits a full
-penalty and reverts on `require(stalkPenaltyBdv == 0)`, and `getWellConvertCapacity`
-reverts on underflow. Add a Foundry regression test doing two converts in one block.
-
-**Recommended fix.** Return the per-convert **delta** from
-`calculateConvertCapacityPenalty`/`calculatePerWellCapacity` (i.e.
-`overallAmountInDirectionOfPeg` / `amountInDirectionOfPeg`) and keep the `.add` in
-`applyStalkPenalty`. (A plain assignment is unsafe because `pdCapacity.inputToken/
-outputToken` stay 0 when the token is Bean or the amount is 0 — see the guarded branches
-at lines 343/353 — so unconditional assignment would wrongly zero an already-accumulated
-well's `used`.)
+**Recommended fix.** Make the `lastRain == 0` fallback exclude roots that finished germinating
+after the rain-start snapshot. Since `balanceOfPlenty` is a view without `firstGerminatingRoots`,
+fix at the booking site in `handleRainAndSops` (lines 137–142): when
+`rainStart-1 == lastUpdate && firstGerminatingRoots > 0 && lastRain == 0`, book plenty on
+`account.roots - firstGerminatingRoots`. Add `assertEq(balanceOfPlenty(user, well), 0)` to
+`testGerminationRainRoots`/`testSecondGerminationRainRoots`, plus an invariant that per-token
+`Σ booked plenty ≤ plentyPerSopToken`.
 
 ---
 
-### BS-03 — [LOW / INFORMATIONAL] Enroot mints a still-germinating deposit's BDV-delta as *active* Stalk/Roots
+### BS-02 — [LOW] Per-block convert-capacity "used" is double-counted in `LibConvert.applyStalkPenalty`
 
-**Location:** `protocol/contracts/beanstalk/silo/EnrootFacet.sol` — `enrootDeposit`
-(lines 114–122) and `enrootDeposits` (lines 218–229); via `LibSilo.mintActiveStalk`
-(`LibSilo.sol:180`) and `LibTokenSilo.incrementTotalDepositedBdv` (`LibTokenSilo.sol:220`).
-**Category:** Germination bypass / accounting · **Confidence:** High mechanism, low
-impact
+**Location:** `protocol/contracts/libraries/Convert/LibConvert.sol` — `applyStalkPenalty`
+(writes, 240–248), `calculateConvertCapacityPenalty` (337) / `calculatePerWellCapacity` (372)
+return cumulative totals, forwarded via `calculateStalkPenalty` (295–300). **Category:**
+Accounting corruption · **Confidence:** High · **Live:** Yes.
 
-**Description.** The enroot paths do not check the germination state of the crate being
-enrooted. When an Unripe deposit whose BDV has appreciated is enrooted while still
-germinating, the BDV-delta is routed through `mintActiveStalk` /
-`incrementTotalDepositedBdv` as **active** Stalk/Roots rather than germinating — granting
-a share of `earnedBeans` and future mints up to ~2 seasons early.
+`calculateConvertCapacityPenalty`/`calculatePerWellCapacity` return `stored_used + amount`
+(cumulative), and `applyStalkPenalty` then `.add`s that back onto the same slot →
+`2·stored_used + amount`. First convert of a block is correct (`stored_used == 0`); every
+subsequent same-block convert roughly doubles the recorded `used` (Arbitrum ≈ 0.25 s blocks).
 
-**Impact.** Bounded and small: extractable value is the intra-window (≤2-season) Unripe
-BDV appreciation, which is driven by protocol recapitalization (not single-tx
-manipulable), and Unripe deposits are an edge case on L2. Totals reconcile at
-`endTotalGermination` (no permanent inflation); all `Invariable` modifiers still pass
-(it inflates internal Stalk/Roots, not a watched balance). Access is limited to the
-caller's own deposits (no griefing of others). The completeness critic recommends
-**Informational**; it overlaps a Pass-1 candidate already judged dust. Worth a code
-comment / fix but likely not a payable finding on its own.
+**Impact (no fund loss, same-block scope):** the 2nd+ Bean↔Well converts in a block see inflated
+`used` → spurious stalk penalty → `ConvertFacet.convert`'s `require(stalkPenaltyBdv == 0)`
+**reverts** genuine peg-defending converts; `pipelineConvert` silently over-burns grown Stalk;
+and `ConvertGettersFacet.getWellConvertCapacity` **underflows and reverts** once inflated `used`
+exceeds the well's capped ΔB, breaking integrations. Always in the *restrictive* direction — no
+over-conversion. Low (arguably Low–Medium for peg-defense griefing + integration breakage).
 
-**Recommended fix.** In enroot, branch on `LibGerminate.getGerminationState(token, stem)`
-and, for a still-germinating crate, route the BDV-delta via
-`LibTokenSilo.incrementTotalGerminating` + `LibSilo.mintGerminatingStalk` (bumping
-`unclaimedGerminating` for the correct season) instead of the active paths.
+**Fix:** return the per-convert **delta** from the helpers and keep the `.add` in
+`applyStalkPenalty` (plain assignment is unsafe because the Bean/zero-amount branches leave
+`pdCapacity.inputToken/outputToken` at 0).
 
 ---
 
-## 4. Areas Requiring Further Manual Validation (highest-value next steps)
+### BS-03 — [LOW] `LibChainlinkOracle` has no Arbitrum L2 sequencer-uptime check
 
-The guard architecture (`Invariable` + dual reentrancy lock) is effective against
-drain/reentry classes but is **blind** on one surface: the **oracle → mint (deltaB)
-path**, where `noSupplyIncrease` is satisfied *by construction* — a corrupted or
-manipulable deltaB mints Beans "legitimately." This is where a real Critical/High is
-most likely to hide and where automated static review is weakest. Prioritize a dedicated
-human + differential-fuzzing pass on:
+**Location:** `protocol/contracts/libraries/Oracle/LibChainlinkOracle.sol` — `getPrice`
+(69–114) / `getTwap` (122–214) / `checkForInvalidTimestampOrAnswer` (233–247). Consumed via
+`LibUsdOracle` → `LibWell.getRatiosAndBeanIndex` → `LibWellMinting` (ΔB/mint) and
+`LibWellConvert.sol:43,62` (convert peg target). **Category:** Oracle / L2 robustness ·
+**Confidence:** High · **Live:** Yes (latent; not attacker-triggerable).
 
-- **`LibWellMinting` / `LibWell.getRatiosAndBeanIndex` + Chainlink failover + `LibDeltaB`.**
-  The time-weighted deltaB snapshot at the season boundary, the try/catch oracle-failure
-  fallback, `WELL_MINIMUM_BEAN_BALANCE` handling, and multi-well aggregation — verify
-  none is biasable by pump-reserve manipulation or a manipulable/newly-whitelisted well.
-- **`Season/Sun.sol` mint distribution + `LibEvaluate`/`LibGauge`/`LibCases`.** The
-  seed-gauge (`BeanToMaxLpGpPerBdvRatio`), temperature/caseId inputs (podRate, L2SR from
-  Well reserves/supply), and mint shipping — check single-block manipulability of each
-  snapshot input and caseId bounds. (Pass-2 flagged, but did not confirm, a possible
-  mismatch between `setSoilAbovePeg` pod-rate bucket boundaries and the caseId pod-rate
-  decomposition — worth a manual look at `Weather.sol`/`LibEvaluate.sol`.)
-- **`LibTractor` blueprint auth.** EIP-712 hash field coverage, nonce/`maxNonce` replay
-  (incl. chainId), and `operatorPasteInstrs` / `PUBLISHER_COPY_INDEX` substitution bounds
-  — replay/auth bugs sidestep every balance/supply invariant.
-- **Marketplace** (`fillPodOrder`/`fillPodListing`, listing/order hashing, `orderLockedBeans`)
-  — a recently-changed area ("marketplace fixes and tests"); audit fill/price rounding and
-  locked-Bean accounting desync.
+The oracle validates decimals, `roundId != 0`, timestamp freshness (against generous 4h/36h
+timeouts), and `answer > 0` — but **never reads the Arbitrum sequencer uptime feed** (grep for
+`sequencer`/`uptimeFeed`/`GRACE_PERIOD` across `protocol/contracts` returns zero hits;
+independently confirmed). After a sequencer outage, `latestRoundData` returns a pre-outage price
+that still passes the staleness check, so ΔB/mint and convert peg targets are computed on a stale
+price during the recovery grace window.
+
+**Why Low:** requires an actual sequencer outage coinciding with a real ETH/wstETH move
+(not attacker-forced); L2 txs cannot execute *during* the outage, so only the post-restart window
+is usable; over-mint is hard-capped at 1%/season (`LibMinting.checkForMaxDeltaB`), distributed
+pro-rata (not directable), and self-corrects next season. No single-tx variant.
+
+**Fix:** read the Arbitrum L2 Sequencer Uptime Feed (`0xFdB631F5EE196F0ed6FAa767959853A9F217697D`)
+in `getPrice`/`getTwap`; revert/return 0 if status ≠ 0 or `block.timestamp - startedAt <
+GRACE_PERIOD` (~3600 s). Tighten the 36h timeouts toward true heartbeats as defense in depth.
+
+---
+
+### BS-04 — [INFORMATIONAL] Enroot mints a still-germinating deposit's BDV-delta as *active* Stalk/Roots
+
+**Location:** `protocol/contracts/beanstalk/silo/EnrootFacet.sol` — `enrootDeposit` (114–122) /
+`enrootDeposits` (218–229). **Confidence:** High mechanism, dust impact · **Live:** Yes.
+
+Enroot does not check germination state, so an appreciating Unripe deposit enrooted while
+germinating has its BDV-delta routed through `mintActiveStalk`/`incrementTotalDepositedBdv` as
+active ~2 seasons early. Value is bounded to intra-window Unripe BDV appreciation (recap-driven,
+not single-tx manipulable), self-scoped, and reconciles at `endTotalGermination`. Worth a comment/
+fix but likely not payable. *(Note: same germination-vs-snapshot mismatch family as BS-01 —
+worth checking whether any other rain/SOP boundary path has the analogous gap.)*
+
+---
+
+### BS-05 — [HIGH but NOT LIVE] `L1TokenFacet.transferInternalTokenFrom` omits `checkBeanAsset`
+
+**Location:** `protocol/contracts/beanstalk/migration/L1TokenFacet.sol` — `transferInternalTokenFrom`
+(77–96) vs guarded `transferToken` (62–71) / `checkBeanAsset` (306–320). **Status: DEAD — not
+exploitable in production.**
+
+`transferToken` reverts on Bean-family assets (the freeze that keeps the L2 re-issuance snapshot
+immutable); the sibling `transferInternalTokenFrom` performs the identical internal→external move
+**without** `checkBeanAsset` and skips allowance when `sender == msg.sender`, so `BEAN` can be
+pulled out of the L1 diamond. Verified real at the code level (and `ReseedL2Migration.init()` only
+pauses + moves LP to BCM, leaving internal BEAN intact). **However**, the L1→L2 migration is
+**complete**: the L1 diamond is paused/deprecated with no value at risk, so this is historical and
+**not a valid live submission**. Included for completeness and as a fix reference (add
+`checkBeanAsset` to the function) should any residual L1 balances ever be reactivated.
+
+---
+
+## 4. What Could Not Be Ruled Out From Source Alone
+
+- **BS-01 PoC / PnL:** `forge` unavailable here; the underflow revert and exact stolen WETH were
+  traced but not executed. A fork test extending `testGerminationRainRoots` confirms High or
+  downgrades it — do this first.
+- **Flood economics:** how often live Arbitrum Beanstalk sustains oversaturation (P>1, pod rate
+  <5% across ≥2 seasons) and typical `amountOut` vs `rain.roots` — sets the real dollar impact.
+- **Oracle (BS-03):** deployed Chainlink feed addresses/heartbeats/timeouts, real sequencer-outage
+  history, and the Multi Flow Pump TWA cadence that bounds the grace-window divergence.
+- **Deployed-vs-repo drift:** whether the live `LibFlood`/`LibSilo._mow`/`ClaimFacet` bytecode
+  matches repo 3.0.1 (facet-cut history), and current whitelisted-well liquidity.
 
 ---
 
 ## 5. Recommendations for Bug Bounty Submission
 
-1. **Confirm BS-01's live state first.** Query the L1 Beanstalk diamond on-chain:
-   is `transferInternalTokenFrom` still a live selector, do internal BEAN balances still
-   exist, and is there residual L1 liquidity? If yes → strong High submission with the
-   Foundry fork PoC above. If the migration is fully unwound → likely informational.
-2. **Write Foundry PoCs.** BS-02 is the cleanest live-L2 PoC: two converts in one block →
-   assert the third reverts and `getWellConvertCapacity` underflows. This is a concrete,
-   reproducible, in-scope bug even if only Low.
-3. **Cross-check the audit repo.** Search `BeanstalkFarms/Beanstalk-Audits` (Halborn,
-   Trail of Bits) for the migration transfer paths, convert-capacity accounting, and
-   enroot/germination before submitting — exclude any duplicate.
-4. **Prioritize by expected payout:** (a) BS-01 *if* live; (b) invest manual effort in the
-   Section-4 oracle/mint path, which offers the highest upside; (c) BS-02 as a solid,
-   low-effort Low submission.
-5. **Include a fix with each PoC** — Immunefi payouts trend higher with a concrete patch.
-   Submit via https://immunefi.com/bounty/beanstalk with the Foundry test, fork block, and
-   patch attached.
+1. **Prioritize BS-01.** Build the Foundry PoC extending `sun/Flood.t.sol::testGerminationRainRoots`
+   to show (a) `balanceOfPlenty(user, well) != 0` for the pre-rain germinating depositor while
+   `balanceOfRainRoots == 0`, and (b) an honest claimant reverting at `ClaimFacet.sol:104`. That
+   converts medium→high confidence and quantifies loss — what an Immunefi High needs.
+2. **Cross-check the audit repo** (`Beanstalk-Audits`, Halborn + Trail of Bits) for the germination/
+   Flood redesign and the sequencer-uptime check before submitting — exclude duplicates.
+3. **Include the fix** with each PoC (Section 3) — Immunefi payouts trend higher with a patch.
+4. **Secondary effort:** a fork-based sweep for *other* SOP/germination-boundary mismatches (enroot
+   or convert during rain hitting the same current-roots-vs-snapshot gap), then BS-02/BS-03 as
+   low-effort Low submissions / defense-in-depth.
+5. **Submit** via https://immunefi.com/bounty/beanstalk with the Foundry test, fork block, loss
+   quantification, and patch.
 
 ---
 
 ## Appendix A — Candidates analyzed and rejected (do not submit as-is)
 
-These were generated and then refuted under adversarial verification. Documented so the
-researcher does not waste a submission on them.
+Refuted under adversarial verification; documented so no submission is wasted.
 
-| Candidate | Claimed | Verdict — why rejected |
+| Candidate | Claimed | Why rejected |
 |---|---|---|
-| Chop-convert (UNRIPE→RIPE) "mints unbacked Stalk/Seeds" | High | **Invalid.** Base-Stalk-neutral: `_withdrawTokens` burns `fromBdv` stalk, `_depositTokensForConvert` mints `toBdv==fromBdv`; Unripe already earns Stalk on full unpenalized underlying **by design**. No extra Stalk, no token extraction. |
-| Flood/SOP "sandwich drains plenty / forces inflation" | Medium | **Invalid — economics inverted.** SOP swaps the pool to a **fixed target reserve** set by an *external USD oracle* (`LibWell`), invariant to pool manipulation; the described front-run *benefits* stalkholders and *loses* money for the attacker. |
-| PipelineConvert view-getter read-only reentrancy | Info | Rejected. `nonReentrant` blocks all Beanstalk state writes; harm is purely to a hypothetical unnamed external integrator, not in-scope Beanstalk code. |
-| `nonReentrant` bypass via unguarded Depot in farm batch | Info | Rejected. Depot already runs unlocked at top level; each `nonReentrant` fn is atomic and holds its own lock during external calls — re-entry from a clean state ≡ a normal sequential call. Nested farm/tractor stay blocked (`farmingStatus`). |
-| Tractor pipe → re-entry redirect | Invalid | Rejected. `blueprint.data` + `operatorPasteInstrs` are fully covered by the publisher's EIP-712 signature; operator can only redirect a target the publisher explicitly signed a paste instruction for — self-inflicted authoring error. |
-| `refundEth()` sweeps stray Diamond ETH via `farm([])` | Low | Rejected. Standard periphery "refund leftover msg.value" pattern; only sweeps *already-stranded* self-misdirected ETH; no protocol/entitled funds at risk. |
-| `tractor()` misdirects leftover `msg.value` to publisher | Info | Rejected. Requires the operator to voluntarily over-fund; self-inflicted, no third-party loss. |
-| `payFertilizer` lacks `nonReentrant` | Info | Rejected. `amount` is internally computed and not attacker-controllable; `lastBpf` is written before the callback (deltaBpf=0 on re-entry); credits internal balance (no ERC20 move). |
-| ERC1155 `isApprovedForAll` not consulted by Deposit transfers | Info | Rejected. Divergence is strictly **more** restrictive than ERC1155; grants no unintended authority. |
-| `LibDibbler` dust Pod rounding on tiny sows | Info | Rejected. Fixed additive (~12 micro-Pods/sow, non-scaling); ~83k txs per whole Pod, gas-negative. |
-| `setSoilAbovePeg` pod-rate bucket vs caseId decomposition mismatch | Info | **Invalid** on trace — boundaries reconcile. (Flagged in §4 for a manual second look.) |
+| Season-boundary / flash-loan ΔB manipulation of the seasonal mint | Med | **Invalid.** Well pump TWA/geometric smoothing + `LibMinting` 1%-of-supply mint cap defeat single-block/flash manipulation; profit does not survive. |
+| Chop-convert (UNRIPE→RIPE) "mints unbacked Stalk" | High | **Invalid.** Base-Stalk-neutral; Unripe earns Stalk on full unpenalized underlying by design. |
+| Flood/SOP "sandwich drains plenty" | Med | **Invalid — economics inverted.** SOP swaps to a fixed *external-oracle* target reserve; the front-run *benefits* stalkholders. |
+| `LibChainlinkOracle` oversized 36h timeouts / `answeredInRound` unchecked | Low | Invalid/Info — `answeredInRound` deprecated; timeout tuning is defense-in-depth, folded into BS-03. |
+| `setSoilAbovePeg` pod-rate bucket vs caseId decomposition mismatch | Info | Invalid on trace — buckets reconcile. |
+| PipelineConvert view-getter read-only reentrancy | Info | Harm is to a hypothetical external integrator, not in-scope Beanstalk code. |
+| `nonReentrant` bypass via unguarded Depot in farm batch | Info | Depot already runs unlocked+atomic at top level; re-entry ≡ normal sequential call; nested farm blocked. |
+| Tractor pipe → re-entry redirect | Invalid | `blueprint.data` + `operatorPasteInstrs` fully EIP-712-signed; only publisher-authorized targets reachable. |
+| `refundEth()` sweeps stray Diamond ETH via `farm([])` | Low | Standard periphery refund; only relocates already-stranded self-misdirected ETH. |
+| `tractor()` misdirects leftover `msg.value` to publisher | Info | Operator self-inflicted over-funding. |
+| `payFertilizer` lacks `nonReentrant` | Info | `amount` internally computed; `lastBpf` written pre-callback; internal-balance credit only. |
+| ERC1155 `isApprovedForAll` not consulted by Deposit transfers | Info | Strictly *more* restrictive than ERC1155. |
+| `LibDibbler` dust Pod rounding | Info | Fixed additive; ~83k txs per Pod, gas-negative. |
 
-*Assessment produced by automated multi-agent static review with adversarial
-verification and independent author confirmation of each reported finding. It is a
-starting point for manual validation, not a guarantee of completeness or of exploit
-viability — always confirm with an executable PoC before submitting.*
+*Produced by automated multi-agent static review with adversarial verification and independent
+author confirmation of each reported finding. A starting point for manual validation, not a
+guarantee of completeness — always confirm with an executable PoC before submitting.*
